@@ -64,7 +64,14 @@ jobs:
           for version in 11.8 12.6; do
             cudamgr use "$version"
             eval "$(cudamgr env)"
-            nvcc --version | grep -F "release $version"
+            echo "--- switched to $version ---"
+            cudamgr current --json | jq -c '{active: .data.active, nvcc: .data.nvcc_present}'
+            command -v nvcc
+            nvcc_version="$(nvcc --version 2>&1)" || {
+              echo "nvcc --version exited $?"; printf '%s\n' "$nvcc_version"; exit 1
+            }
+            printf '%s\n' "$nvcc_version"
+            printf '%s' "$nvcc_version" | grep -F "release $version"
           done
           # Switching must not stack duplicate PATH entries.
           n=$(printf '%s' "$PATH" | tr ':' '\n' | grep -c "\.cudamgr/versions" || true)
@@ -81,7 +88,12 @@ jobs:
         run: |
           set -euo pipefail
           cudamgr --version
-          cudamgr doctor --json | jq -e '.ok'
+          # `doctor` exits 1 when it judges the system Incompatible, and a hosted
+          # runner has no GPU, so that is the expected result here. Assert on the
+          # document - it must still be a complete one.
+          doctor="$(cudamgr doctor --json 2>/dev/null || true)"
+          test -n "$doctor"
+          printf '%s' "$doctor" | jq -e '.schema_version == 1 and (.data.compatibility_status | type == "string")'
 
   bad-profile:
     runs-on: ubuntu-latest
