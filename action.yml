@@ -1,0 +1,168 @@
+name: Setup CudaMgr
+description: Install CUDA toolkits without root, and hand them to later steps
+author: CudaMgr
+
+branding:
+  icon: cpu
+  color: green
+
+inputs:
+  cudamgr-version:
+    description: >-
+      CudaMgr release to install, such as `0.5.0`, or `latest`.
+    required: false
+    default: latest
+  cuda:
+    description: >-
+      Space-separated CUDA toolkit versions to install, such as `12.6` or
+      `11.8 12.6`. Each is downloaded, checked against NVIDIA's published
+      SHA256, and unpacked under the runner's home directory. Leave empty to
+      install only the `cudamgr` binary.
+    required: false
+    default: ''
+  cuda-default:
+    description: >-
+      Which installed version later steps should find first. Defaults to the
+      last entry of `cuda`.
+    required: false
+    default: ''
+  github-token:
+    description: >-
+      Token used only to look up the latest release. Defaults to the workflow
+      token, which avoids the shared-IP rate limit on unauthenticated calls.
+    required: false
+    default: ${{ github.token }}
+  profile:
+    description: >-
+      Install profile for each toolkit: `minimal` (compiler, runtime, headers;
+      about 85 MB), `toolkit` (default; about 1.1 GB) or `full` (about 3.3 GB).
+    required: false
+    default: minimal
+
+outputs:
+  version:
+    description: The CudaMgr version that was installed.
+    value: ${{ steps.cudamgr.outputs.version }}
+  cuda-home:
+    description: >-
+      Absolute path of the activated toolkit. Empty when no `cuda` version was
+      requested.
+    value: ${{ steps.activate.outputs.cuda-home }}
+  cuda-version:
+    description: The activated CUDA version. Empty when no `cuda` was requested.
+    value: ${{ steps.activate.outputs.cuda-version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install cudamgr
+      id: cudamgr
+      shell: bash
+      env:
+        CUDAMGR_VERSION: ${{ inputs.cudamgr-version }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        version="$CUDAMGR_VERSION"
+        if [ "$version" = "latest" ]; then
+          # Resolve the tag rather than trusting installer defaults, so the log
+          # says which build ran and the action's output is usable downstream.
+          auth=()
+          # `if`, not `&&`: under `set -e` a failing test on the left of `&&`
+          # makes the whole compound command fail, and the step would exit when
+          # the token happened to be empty rather than when something went wrong.
+          if [ -n "${GH_TOKEN:-}" ]; then
+            auth=(-H "Authorization: Bearer $GH_TOKEN")
+          fi
+          version="$(curl -fsSL "${auth[@]}" \
+            https://api.github.com/repos/cudamgr/cudamgr/releases/latest \
+            | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -1)"
+        fi
+        if [ -z "$version" ]; then
+          echo "::error::Could not resolve the latest CudaMgr release."
+          exit 1
+        fi
+
+        curl -fsSL https://raw.githubusercontent.com/cudamgr/cudamgr/main/install.sh \
+          | CUDAMGR_VERSION="v$version" sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Install CUDA toolkits
+      if: inputs.cuda != ''
+      shell: bash
+      env:
+        CUDA_VERSIONS: ${{ inputs.cuda }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        set -euo pipefail
+        bin="$HOME/.local/bin/cudamgr"
+        case "$PROFILE" in
+          minimal) flag=--minimal ;;
+          toolkit|default) flag= ;;
+          full) flag=--full ;;
+          *) echo "::error::profile must be minimal, toolkit or full, not '$PROFILE'"; exit 1 ;;
+        esac
+        for version in $CUDA_VERSIONS; do
+          echo "::group::cudamgr install $version"
+          # --yes: the runner is non-interactive and nothing here is destructive.
+          "$bin" install "$version" $flag --yes
+          echo "::endgroup::"
+        done
+
+    - name: Activate
+      id: activate
+      if: inputs.cuda != ''
+      shell: bash
+      env:
+        DEFAULT_VERSION: ${{ inputs.cuda-default }}
+        ALL_VERSIONS: ${{ inputs.cuda }}
+      run: |
+        set -euo pipefail
+        bin="$HOME/.local/bin/cudamgr"
+
+        wanted="${DEFAULT_VERSION:-}"
+        if [ -z "$wanted" ]; then
+          # Last entry wins: `cuda: 11.8 12.6` should activate 12.6, because the
+          # newest is what people mean when they list several.
+          for version in $ALL_VERSIONS; do wanted="$version"; done
+        fi
+
+        # Plain `use`, never `use --install`. The previous step already installed
+        # everything in `cuda`, so `--install` here can only mean one of two
+        # things, and both are wrong in CI: it either starts a download the user
+        # did not ask for (a default-profile install is ~1.1 GB), or it prompts a
+        # runner that has no stdin. `use` fails fast with a message naming the
+        # version, which is what a misconfigured `cuda-default` deserves.
+        "$bin" use "$wanted"
+
+        # `env --shell github` emits exactly what $GITHUB_ENV wants: bare
+        # KEY=value, no quoting, nothing to expand. PATH cannot be set this way -
+        # GitHub discards it - so the bin directory goes to $GITHUB_PATH and comes
+        # from --json rather than from parsing the same output twice.
+        "$bin" env --shell github >> "$GITHUB_ENV"
+        "$bin" current --json | jq -r '.data.path + "/bin"' >> "$GITHUB_PATH"
+
+        cuda_home="$("$bin" current --json | jq -r '.data.path')"
+        echo "cuda-home=$cuda_home" >> "$GITHUB_OUTPUT"
+        echo "cuda-version=$("$bin" current --json | jq -r '.data.active')" >> "$GITHUB_OUTPUT"
+        echo "CUDA_HOME=$cuda_home" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Report
+      shell: bash
+      env:
+        CUDAMGR_OUTPUT: ${{ steps.cudamgr.outputs.version }}
+      run: |
+        set -euo pipefail
+        {
+          echo "### CudaMgr $CUDAMGR_OUTPUT"
+          echo
+          echo '```json'
+          "$HOME/.local/bin/cudamgr" doctor --json | jq '{
+            status: .data.compatibility_status,
+            gpu: .data.system_info.gpu.name,
+            driver: .data.system_info.driver.version,
+            max_cuda: .data.system_info.driver.max_cuda_version
+          }'
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
