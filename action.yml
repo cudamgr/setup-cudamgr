@@ -63,7 +63,7 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
-        version="$CUDAMGR_VERSION"
+        version="${CUDAMGR_VERSION:-latest}"
         if [ "$version" = "latest" ]; then
           # Resolve the tag rather than trusting installer defaults, so the log
           # says which build ran and the action's output is usable downstream.
@@ -83,9 +83,31 @@ runs:
           exit 1
         fi
 
-        curl -fsSL https://raw.githubusercontent.com/cudamgr/cudamgr/main/install.sh \
-          | CUDAMGR_VERSION="v$version" sh
-        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        # Both installers are told to use the same directory, so every later step
+        # can say `cudamgr` without caring which platform it is on. Windows needs
+        # it in native form because `$GITHUB_PATH` takes a Windows path there;
+        # in-step calls use the POSIX form, which is what bash sees.
+        posix_bin="$HOME/.local/bin"
+        if [ "${RUNNER_OS:-}" = "Windows" ]; then
+          # install.sh refuses a MINGW/MSYS host outright
+          # (`error: unsupported operating system: MINGW64_NT-...`), and `shell:
+          # bash` on a Windows runner *is* Git Bash. PowerShell is the supported
+          # path there, so switch rather than work around it.
+          export CUDAMGR_VERSION="v$version"
+          CUDAMGR_INSTALL_DIR="$(cygpath -w "$posix_bin")"
+          export CUDAMGR_INSTALL_DIR
+          powershell -NoProfile -Command "irm https://raw.githubusercontent.com/cudamgr/cudamgr/main/install.ps1 | iex"
+          echo "$CUDAMGR_INSTALL_DIR" >> "$GITHUB_PATH"
+        else
+          curl -fsSL https://raw.githubusercontent.com/cudamgr/cudamgr/main/install.sh \
+            | CUDAMGR_VERSION="v$version" sh
+          echo "$posix_bin" >> "$GITHUB_PATH"
+        fi
+
+        # `$GITHUB_PATH` only reaches *later* steps, so make the binary usable in
+        # this one too.
+        export PATH="$posix_bin:$PATH"
+        cudamgr --version
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Install CUDA toolkits
@@ -96,17 +118,22 @@ runs:
         PROFILE: ${{ inputs.profile }}
       run: |
         set -euo pipefail
-        bin="$HOME/.local/bin/cudamgr"
-        case "$PROFILE" in
+        # `$GITHUB_PATH` is supposed to reach later steps, but a composite step
+        # that depends on it fails in a way that is hard to read if the runner
+        # disagrees. Prepending the same directory is one line and removes the
+        # question.
+        export PATH="$HOME/.local/bin:$PATH"
+        case "${PROFILE:-minimal}" in
           minimal) flag=--minimal ;;
           toolkit|default) flag= ;;
           full) flag=--full ;;
           *) echo "::error::profile must be minimal, toolkit or full, not '$PROFILE'"; exit 1 ;;
         esac
-        for version in $CUDA_VERSIONS; do
+        for version in ${CUDA_VERSIONS:-}; do
           echo "::group::cudamgr install $version"
           # --yes: the runner is non-interactive and nothing here is destructive.
-          "$bin" install "$version" $flag --yes
+          # shellcheck disable=SC2086  # $flag is intentionally word-split (may be empty)
+          cudamgr install "$version" $flag --yes
           echo "::endgroup::"
         done
 
@@ -119,13 +146,12 @@ runs:
         ALL_VERSIONS: ${{ inputs.cuda }}
       run: |
         set -euo pipefail
-        bin="$HOME/.local/bin/cudamgr"
-
+        export PATH="$HOME/.local/bin:$PATH"
         wanted="${DEFAULT_VERSION:-}"
         if [ -z "$wanted" ]; then
           # Last entry wins: `cuda: 11.8 12.6` should activate 12.6, because the
           # newest is what people mean when they list several.
-          for version in $ALL_VERSIONS; do wanted="$version"; done
+          for version in ${ALL_VERSIONS:-}; do wanted="$version"; done
         fi
 
         # Plain `use`, never `use --install`. The previous step already installed
@@ -134,18 +160,18 @@ runs:
         # did not ask for (a default-profile install is ~1.1 GB), or it prompts a
         # runner that has no stdin. `use` fails fast with a message naming the
         # version, which is what a misconfigured `cuda-default` deserves.
-        "$bin" use "$wanted"
+        cudamgr use "$wanted"
 
         # `env --shell github` emits exactly what $GITHUB_ENV wants: bare
         # KEY=value, no quoting, nothing to expand. PATH cannot be set this way -
         # GitHub discards it - so the bin directory goes to $GITHUB_PATH and comes
         # from --json rather than from parsing the same output twice.
-        "$bin" env --shell github >> "$GITHUB_ENV"
-        "$bin" current --json | jq -r '.data.path + "/bin"' >> "$GITHUB_PATH"
+        cudamgr env --shell github >> "$GITHUB_ENV"
+        cudamgr current --json | jq -r '.data.path + "/bin"' >> "$GITHUB_PATH"
 
-        cuda_home="$("$bin" current --json | jq -r '.data.path')"
+        cuda_home="$(cudamgr current --json | jq -r '.data.path')"
         echo "cuda-home=$cuda_home" >> "$GITHUB_OUTPUT"
-        echo "cuda-version=$("$bin" current --json | jq -r '.data.active')" >> "$GITHUB_OUTPUT"
+        echo "cuda-version=$(cudamgr current --json | jq -r '.data.active')" >> "$GITHUB_OUTPUT"
         echo "CUDA_HOME=$cuda_home" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Report
@@ -154,11 +180,25 @@ runs:
         CUDAMGR_OUTPUT: ${{ steps.cudamgr.outputs.version }}
       run: |
         set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        # `doctor --json` still prints the whole document when it judges the system
+        # Incompatible, and exits 1 to say so. A hosted runner has no GPU, so that
+        # is the normal case here, and under `set -o pipefail` it would kill a step
+        # whose only job is to report. Capture the document either way; the report
+        # itself says `Incompatible` if it is.
+        doctor_json="$(cudamgr doctor --json 2>/dev/null || true)"
+        if [ -z "$doctor_json" ]; then
+          echo "### CudaMgr $CUDAMGR_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo "\`cudamgr doctor\` produced no output." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
         {
           echo "### CudaMgr $CUDAMGR_OUTPUT"
           echo
           echo '```json'
-          "$HOME/.local/bin/cudamgr" doctor --json | jq '{
+          printf '%s' "$doctor_json" | jq '{
             status: .data.compatibility_status,
             gpu: .data.system_info.gpu.name,
             driver: .data.system_info.driver.version,
