@@ -104,6 +104,31 @@ on it before spending anything:
 Hosted runners have no GPU, so `doctor` reports no driver and CUDA still installs
 and compiles — it just cannot execute kernels. For that you need a GPU runner.
 
+## The GCC that ships with the runner is too new for CUDA
+
+`ubuntu-latest` carries a GCC newer than CUDA accepts. CUDA 12.6's `host_config.h`
+stops at GCC 13:
+
+```
+#error -- unsupported GNU version! gcc versions later than 13 are not supported!
+```
+
+This is a property of the runner image, not of this action, and `cudamgr doctor`
+reports it before you download anything — `.data.system_info.compiler.is_compatible`
+is `false` on such a host. Two ways out:
+
+```yaml
+# compile anyway; CUDA is warning about an untested host compiler, not a broken one
+- run: nvcc -allow-unsupported-compiler hello.cu -o hello
+
+# or install a GCC the toolkit accepts (needs sudo; this action does not use it)
+- run: sudo apt-get install -y gcc-13 g++-13
+- run: nvcc --compiler-bindir /usr/bin/gcc-13 hello.cu -o hello
+```
+
+Neither is hidden from you: the step summary prints the runner's compiler and
+whether the toolkit agrees with it.
+
 ## Platforms
 
 Linux (`ubuntu-latest`) and Windows (`windows-latest`). macOS is not supported,
