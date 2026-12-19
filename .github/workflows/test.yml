@@ -1,0 +1,100 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: binary only
+            cuda: ''
+            assert: none
+          - name: one toolkit
+            cuda: '12.6'
+            assert: single
+          - name: two toolkits
+            cuda: '11.8 12.6'
+            assert: switch
+    name: linux / ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        id: cudamgr
+        with:
+          cuda: ${{ matrix.cuda }}
+
+      - name: The binary is installed and reports a version
+        run: |
+          set -euo pipefail
+          cudamgr --version
+          test -n "${{ steps.cudamgr.outputs.version }}"
+          echo "installed ${{ steps.cudamgr.outputs.version }}"
+
+      - name: No toolkit requested means no toolkit staged
+        if: matrix.assert == 'none'
+        run: |
+          set -euo pipefail
+          cudamgr current --json | jq -e '.data.active == null'
+
+      - name: One toolkit is activated and usable
+        if: matrix.assert == 'single'
+        run: |
+          set -euo pipefail
+          echo "CUDA_HOME=${CUDA_HOME:-<unset>}"
+          test -n "${CUDA_HOME:-}"
+          # Starts with, not equal to: a 12.6.x patch release must not fail the test.
+          case "${{ steps.cudamgr.outputs.cuda-version }}" in 12.6.*) ;; *) echo "got ${{ steps.cudamgr.outputs.cuda-version }}"; exit 1;; esac
+          command -v nvcc
+          nvcc --version | grep -F 'release 12.6'
+          # LD_LIBRARY_PATH must point at the toolkit, not merely be non-empty.
+          case ":$LD_LIBRARY_PATH:" in *":$CUDA_HOME/lib64:"*) ;; *) echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"; exit 1;; esac
+
+      - name: Two toolkits can be switched between
+        if: matrix.assert == 'switch'
+        run: |
+          set -euo pipefail
+          # The last entry is activated by default.
+          cudamgr current --json | jq -e '.data.active | startswith("12.6")'
+          for version in 11.8 12.6; do
+            cudamgr use "$version"
+            eval "$(cudamgr env)"
+            nvcc --version | grep -F "release $version"
+          done
+          # Switching must not stack duplicate PATH entries.
+          n=$(printf '%s' "$PATH" | tr ':' '\n' | grep -c "\.cudamgr/versions" || true)
+          test "$n" -eq 1 || { echo "expected exactly one cudamgr PATH entry, got $n: $PATH"; exit 1; }
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        id: cudamgr
+      - name: The binary runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cudamgr --version
+          cudamgr doctor --json | jq -e '.ok'
+
+  bad-profile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: A wrong profile fails the step instead of silently installing the default
+        continue-on-error: true
+        id: bad
+        uses: ./
+        with:
+          cuda: 12.6
+          profile: enormous
+      - name: The failure was reported
+        run: |
+          set -euo pipefail
+          test "${{ steps.bad.outcome }}" = "failure"
