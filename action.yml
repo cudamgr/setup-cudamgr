@@ -198,11 +198,32 @@ runs:
           echo "### CudaMgr $CUDAMGR_OUTPUT"
           echo
           echo '```json'
+          # The two fields that decide whether a job can *build*, not just whether
+          # a toolkit installed. Both are host properties, and both are cheaper to
+          # read here than to discover 700 MB and forty minutes later.
           printf '%s' "$doctor_json" | jq '{
             status: .data.compatibility_status,
             gpu: .data.system_info.gpu.name,
             driver: .data.system_info.driver.version,
-            max_cuda: .data.system_info.driver.max_cuda_version
+            max_cuda: .data.system_info.driver.max_cuda_version,
+            compiler: (.data.system_info.compiler
+              | if . == null then "none detected"
+                else "\(.name) \(.version) (compatible: \(.is_compatible))" end),
+            glibc: (.data.system_info.glibc
+              | if . == null then "not applicable"
+                else "\(.version) (can compile CUDA 12: \(.can_compile_cuda12))" end)
           }'
           echo '```'
+
+          # Say what to do about it, once, and only when it is true. A summary
+          # that implies the toolkit is ready to build when it cannot be is worse
+          # than no summary.
+          # Note: `can_compile_cuda12 // "n/a"` would be wrong here — jq's `//`
+          # substitutes for both null *and* false, which is exactly the value we
+          # are testing for. Comparing the JSON `false` as a string is deliberate.
+          if [ "$(printf '%s' "$doctor_json" | jq -r '.data.system_info.glibc.can_compile_cuda12')" = "false" ]; then
+            glibc_version="$(printf '%s' "$doctor_json" | jq -r '.data.system_info.glibc.version')"
+            echo
+            echo "_glibc ${glibc_version} cannot parse CUDA 12.x headers for any host compiler, so compiling on this runner will fail. Build inside an image whose libc CUDA understands: <https://github.com/cudamgr/cudamgr/blob/main/docs/kb/toolchain-compatibility.md>._"
+          fi
         } >> "$GITHUB_STEP_SUMMARY"
