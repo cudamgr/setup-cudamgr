@@ -104,49 +104,69 @@ on it before spending anything:
 Hosted runners have no GPU, so `doctor` reports no driver and CUDA still installs
 and compiles — it just cannot execute kernels. For that you need a GPU runner.
 
-## The GCC that ships with the runner is too new for CUDA
+## Compiling on the runner: two walls, not one
 
-`ubuntu-latest` carries a GCC newer than CUDA accepts. CUDA 12.6's `host_config.h`
-stops at GCC 13:
+`ubuntu-latest` cannot compile CUDA 12.6 out of the box, and the obstacle is not
+only the compiler version. Two separate things stop `nvcc`, and only the first
+one is fixable on the runner.
+
+**Wall 1 — the GCC version check.** `host_config.h` rejects anything past GCC 13:
 
 ```
 #error -- unsupported GNU version! gcc versions later than 13 are not supported!
 ```
 
-This is a property of the runner image, not of this action, and `cudamgr doctor`
-reports it before you download anything — `.data.system_info.compiler.is_compatible`
-is `false` on such a host.
-
-**Install a compiler the toolkit accepts, and tell nvcc about it.** That is the
-only recipe that works, and it is what this repository's own CI does on every
-push:
+Install a GCC it accepts and this wall is gone:
 
 ```yaml
 - run: sudo apt-get install -y g++-13
 - run: nvcc -ccbin g++-13 hello.cu -o hello
 ```
 
-`-ccbin` (or `--compiler-bindir`) is a flag on `nvcc`, not on this action, so
-passing it is the same thing you would do at a terminal.
-
-### `-allow-unsupported-compiler` does not get you there
-
-It silences the version check and then fails inside libstdc++ instead, on both
-GCC 14 and GCC 15:
+**Wall 2 — glibc's math headers.** At glibc 2.41 and newer, CUDA 12.6's
+`math_functions.h` and glibc's `bits/mathcalls.h` disagree about `noexcept` on
+`rsqrt`, `cospif`, `sinpif` and friends. Every host compiler hits it, including
+the GCC 13 from wall 1:
 
 ```
-/usr/include/x86_64-linux-gnu/c++/14/bits/c++config.h(827): error:
-    user-defined literal operator not found
-    typedef __decltype(0.0bf16) __bfloat16_t;
+/usr/include/x86_64-linux-gnu/bits/mathcalls.h(206): error:
+    exception specification is incompatible with that of previous function "rsqrt"
 ```
 
-CUDA 12.6's parser does not understand the `__bf16` type that newer libstdc++
-uses. The flag buys you a different error message, not a build. Verified on
-`ubuntu:24.04` with GCC 14 and `ubuntu:25.10` with GCC 15, compiling and
-linking; GCC 13 with the same program compiles, links and runs.
+Measured, same program, same toolkit:
 
-Neither workaround is hidden from you: the step summary prints the runner's
-compiler and whether the toolkit agrees with it.
+| glibc | GCC 13 | GCC 14/15 | `nvcc -ptx` |
+|---|---|---|---|
+| 2.39 (`ubuntu:24.04`) | compiles, links, runs | `__bf16` error | ok |
+| 2.41 (`ubuntu:25.04`) | fails | fails | fails |
+| 2.42 (`ubuntu:25.10`) | fails | fails | fails |
+
+There is no flag for wall 2. `-std=c++17`, `--expt-relaxed-constexpr`,
+`-D__CUDA_NO_MATH_FUNCTIONS__` and `-Xcompiler -fno-exceptions` were each tried
+and none of them help; `-ptx` does not dodge it either, because the host
+preprocessor runs even for device-only output.
+
+### What to do instead: compile in an image whose libc CUDA understands
+
+This is what the action's own test does, and it is what you will do on any
+rolling-release distro:
+
+```yaml
+- uses: cudamgr/setup-cudamgr@v1
+  with: { cuda: 12.6 }
+- run: |
+    docker run --rm -v "$CUDA_HOME:/cuda:ro" -v "$PWD:/src" -w /src ubuntu:24.04       bash -c 'apt-get update -qq && apt-get install -y -qq g++-13 &&
+               PATH=/cuda/bin:$PATH nvcc -ccbin g++-13 hello.cu -o hello'
+```
+
+`-allow-unsupported-compiler` is **not** an alternative. It silences wall 1 and
+then fails inside libstdc++ on the `__bf16` type CUDA cannot parse, on GCC 14 and
+15 alike — a different error message, not a build.
+
+The one thing this action can do for you is answer the question before you
+download: `cudamgr doctor --json` reports
+`system_info.compiler.is_compatible: false` on a host like this, and the step
+summary prints the compiler and the verdict.
 
 ## Platforms
 
