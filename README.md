@@ -115,19 +115,38 @@ stops at GCC 13:
 
 This is a property of the runner image, not of this action, and `cudamgr doctor`
 reports it before you download anything — `.data.system_info.compiler.is_compatible`
-is `false` on such a host. Two ways out:
+is `false` on such a host.
+
+**Install a compiler the toolkit accepts, and tell nvcc about it.** That is the
+only recipe that works, and it is what this repository's own CI does on every
+push:
 
 ```yaml
-# compile anyway; CUDA is warning about an untested host compiler, not a broken one
-- run: nvcc -allow-unsupported-compiler hello.cu -o hello
-
-# or install a GCC the toolkit accepts (needs sudo; this action does not use it)
-- run: sudo apt-get install -y gcc-13 g++-13
-- run: nvcc --compiler-bindir /usr/bin/gcc-13 hello.cu -o hello
+- run: sudo apt-get install -y g++-13
+- run: nvcc -ccbin g++-13 hello.cu -o hello
 ```
 
-Neither is hidden from you: the step summary prints the runner's compiler and
-whether the toolkit agrees with it.
+`-ccbin` (or `--compiler-bindir`) is a flag on `nvcc`, not on this action, so
+passing it is the same thing you would do at a terminal.
+
+### `-allow-unsupported-compiler` does not get you there
+
+It silences the version check and then fails inside libstdc++ instead, on both
+GCC 14 and GCC 15:
+
+```
+/usr/include/x86_64-linux-gnu/c++/14/bits/c++config.h(827): error:
+    user-defined literal operator not found
+    typedef __decltype(0.0bf16) __bfloat16_t;
+```
+
+CUDA 12.6's parser does not understand the `__bf16` type that newer libstdc++
+uses. The flag buys you a different error message, not a build. Verified on
+`ubuntu:24.04` with GCC 14 and `ubuntu:25.10` with GCC 15, compiling and
+linking; GCC 13 with the same program compiles, links and runs.
+
+Neither workaround is hidden from you: the step summary prints the runner's
+compiler and whether the toolkit agrees with it.
 
 ## Platforms
 
